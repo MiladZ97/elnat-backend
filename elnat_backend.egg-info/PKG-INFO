@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: elnat-backend
+Version: 0.1.0
+Summary: Elnätsritnings-backend med tydlig domänstruktur
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi
+Requires-Dist: uvicorn[standard]
+Requires-Dist: pydantic
+Requires-Dist: pydantic-settings
+Requires-Dist: python-dotenv
+Requires-Dist: shapely
+Requires-Dist: geopandas
+Requires-Dist: contextily
+Requires-Dist: osmnx
+Requires-Dist: pyproj
+Requires-Dist: scikit-learn
+Requires-Dist: ezdxf
+Provides-Extra: dev
+Requires-Dist: black; extra == "dev"
+Requires-Dist: ruff; extra == "dev"
+Requires-Dist: pytest; extra == "dev"

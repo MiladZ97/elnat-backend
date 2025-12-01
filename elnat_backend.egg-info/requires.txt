@@ -1,0 +1,17 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+python-dotenv
+shapely
+geopandas
+contextily
+osmnx
+pyproj
+scikit-learn
+ezdxf
+
+[dev]
+black
+ruff
+pytest

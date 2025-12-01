@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "elnat-backend"
+version = "0.1.0"
+description = "Elnätsritnings-backend med tydlig domänstruktur"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic",
+    "pydantic-settings",
+    "python-dotenv",
+    "shapely",
+    "geopandas",
+    "contextily",
+    "osmnx",
+    "pyproj",
+    "scikit-learn",
+    "ezdxf"
+]
+
+[project.optional-dependencies]
+dev = [
+    "black",
+    "ruff",
+    "pytest"
+]
