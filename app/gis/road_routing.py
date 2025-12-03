@@ -3,7 +3,7 @@ from typing import List, Tuple, Union
 import osmnx as ox
 import geopandas as gpd
 from shapely.geometry import LineString, MultiLineString, Point
-from shapely.ops import linemerge
+from shapely.ops import linemerge, substring
 from pathlib import Path
 import ezdxf
 from ..config import settings
@@ -34,7 +34,7 @@ def route_along_roads_wgs84(
         G = ox.graph_from_point(
             (center_lat, center_lon),
             dist=dist_m,
-            network_type="all",
+            network_type="drive",
             simplify=True
         )
 
@@ -42,7 +42,7 @@ def route_along_roads_wgs84(
             raise RuntimeError("Graph contains no edges – no ways found in area.")
 
         # 2. Hitta närmaste noder
-        orig_node = ox.nearest_nodes(G, start_lon, start_lat)
+        orig_node = add_point_as_graph_node(G, start_lat, start_lon)
         dest_node = ox.nearest_nodes(G, end_lon, end_lat)
 
         # 3. Beräkna kortaste väg (Dijkstra)
@@ -99,3 +99,72 @@ def route_along_roads_wgs84(
 
     except Exception as e:
         raise RuntimeError(f"OSM road routing failed: {e}") from e
+    
+    
+def add_point_as_graph_node(G, lat: float, lon: float, node_id: int | None = None):
+    """
+    Skapar en ny nod på närmaste vägkant i grafen, så nära (lat, lon) som möjligt.
+    Returnerar node_id:t som kan användas i shortest_path.
+    """
+
+    x, y = lon, lat  # OSMnx kör x=lon, y=lat
+
+    # 1. Hitta närmaste edge (u, v, key)
+    u, v, key = ox.distance.nearest_edges(G, x, y, return_dist=False)
+    edge_data = G[u][v][key]
+
+    # 2. Hämta geometri för kanten
+    if "geometry" in edge_data:
+        line = edge_data["geometry"]
+    else:
+        line = LineString(
+            [
+                (G.nodes[u]["x"], G.nodes[u]["y"]),
+                (G.nodes[v]["x"], G.nodes[v]["y"]),
+            ]
+        )
+
+    # 3. Projektera punkten på linjen (så vi hamnar på vägen)
+    p = Point(x, y)
+    s = line.project(p)                  # avstånd längs linjen
+    snapped = line.interpolate(s)        # punkt på linjen
+
+    # 4. Skapa nytt node_id
+    if node_id is None:
+        # funkar om dina noder är int
+        node_id = max(G.nodes) + 1
+
+    G.add_node(node_id, x=snapped.x, y=snapped.y)
+
+    # 5. Splitta original-linjen i två delar: u→new, new→v
+    part1 = substring(line, 0, s)               # u till new
+    part2 = substring(line, s, line.length)     # new till v
+
+    # Längder i meter, proportionellt mot original "length"
+    total_len = edge_data.get("length", ox.distance.great_circle(
+        G.nodes[u]["y"], G.nodes[u]["x"],
+        G.nodes[v]["y"], G.nodes[v]["x"],
+    ))
+    len1 = total_len * (part1.length / line.length)
+    len2 = total_len * (part2.length / line.length)
+
+    # 6. Ta bort gamla kanten u–v
+    G.remove_edge(u, v, key)
+
+    # 7. Lägg in nya kanter med uppdelad geometri
+    base1 = edge_data.copy()
+    base2 = edge_data.copy()
+
+    base1["geometry"] = part1
+    base1["length"] = len1
+
+    base2["geometry"] = part2
+    base2["length"] = len2
+
+    # Lägg till åt båda håll (så det funkar för drive/“oneway” också)
+    G.add_edge(u, node_id, **base1)
+    G.add_edge(node_id, v, **base2)
+    G.add_edge(v, node_id, **base2)
+    G.add_edge(node_id, u, **base1)
+
+    return node_id

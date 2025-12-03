@@ -15,6 +15,9 @@ from ..gis.map_background import MapBackgroundGenerator, MapBackgroundConfig
 from ..gis.road_routing import route_along_roads_wgs84
 from ..config import settings
 
+TRENCH_WIDTH = 2.5        # meter (eller samma enhet som dina 3857-koordinater)
+TRENCH_BAR_SPACING = 4.0  # avstånd mellan tvärstreck
+
 class DrawingGenerator(ABC):
     @abstractmethod
     def generate(
@@ -40,6 +43,7 @@ class EzDxfDrawingGenerator(DrawingGenerator):
         cable_line_3857: LineString,
         trench_line_3857: LineString | None,
         bbox_3857: tuple[float, float, float, float] | None,
+        request: CableRouteRequest
     ) -> None:
         """
         Skapar en debug-PNG där kabel- och schaktlinjen ritas ovanpå samma
@@ -63,14 +67,75 @@ class EzDxfDrawingGenerator(DrawingGenerator):
         except Exception as e:
             print(f"[WARN] Could not load basemap in debug preview: {e}")
 
-        # 2) Kabel (blå linje)
-        gdf_cable = gpd.GeoSeries([cable_line_3857], crs="EPSG:3857")
-        gdf_cable.plot(ax=ax, linewidth=2)
+        # # 2) Kabel (blå linje, enkel)
+        # gdf_cable = gpd.GeoSeries([cable_line_3857], crs="EPSG:3857")
+        # gdf_cable.plot(ax=ax, linewidth=2, color="blue")
 
-        # 3) Schakt (röd linje) om vi har en
+        # 3) Schakt – samma "stege"-mönster som i DXF
         if trench_line_3857 is not None:
-            gdf_trench = gpd.GeoSeries([trench_line_3857], crs="EPSG:3857")
-            gdf_trench.plot(ax=ax, linewidth=2)
+            try:
+                # Gör bredd & spacing proportionell mot kartans storlek
+                bbox_size = max(maxx - minx, maxy - miny)
+                preview_width = bbox_size / 300.0   # justera 150 upp/ner efter smak
+                half_width = preview_width / 2.0
+
+                bar_spacing = preview_width * 1.2   # avstånd mellan tvärstreck
+
+                # a) två parallella kanter runt trench_line_3857
+                left_edge = trench_line_3857.parallel_offset(
+                    half_width, "left", join_style=2, mitre_limit=10.0
+                )
+                right_edge = trench_line_3857.parallel_offset(
+                    half_width, "right", join_style=2, mitre_limit=10.0
+                )
+
+                # MultiLine → ta längsta delen
+                if isinstance(left_edge, MultiLineString):
+                    left_edge = max(left_edge.geoms, key=lambda g: g.length)
+                if isinstance(right_edge, MultiLineString):
+                    right_edge = max(right_edge.geoms, key=lambda g: g.length)
+
+                # rita kanterna
+                lineWidth = 0.3
+                inst_type = getattr(request, "installation_type", None)
+                useColorInt = self.installation_color(inst_type)
+                useColorStr = self.map_Color(useColorInt)
+                
+                lx, ly = zip(*left_edge.coords)
+                rx, ry = zip(*right_edge.coords)
+                ax.plot(lx, ly, color=useColorStr, linewidth=lineWidth)
+                ax.plot(rx, ry, color=useColorStr, linewidth=lineWidth)
+
+                # b) tvärstreck över bandet
+                length = trench_line_3857.length
+                s = 0.0
+                while s <= length:
+                    p_center = trench_line_3857.interpolate(s)
+                    s2 = min(s + 0.01, length)
+                    p_next = trench_line_3857.interpolate(s2)
+
+                    dx = p_next.x - p_center.x
+                    dy = p_next.y - p_center.y
+                    seg_len = (dx**2 + dy**2) ** 0.5 or 1.0
+
+                    nx = -dy / seg_len
+                    ny = dx / seg_len
+
+                    x1 = p_center.x + nx * half_width
+                    y1 = p_center.y + ny * half_width
+                    x2 = p_center.x - nx * half_width
+                    y2 = p_center.y - ny * half_width
+
+                    ax.plot([x1, x2], [y1, y2], color=useColorStr, linewidth=lineWidth)
+                    s += bar_spacing
+
+            except Exception as e:
+                print(
+                    f"[WARN] Failed to draw trench pattern in debug preview, "
+                    f"falling back to single line: {e}"
+                )
+                gdf_trench = gpd.GeoSeries([trench_line_3857], crs="EPSG:3857")
+                gdf_trench.plot(ax=ax, linewidth=2, color="red")
 
         ax.set_axis_off()
 
@@ -82,6 +147,39 @@ class EzDxfDrawingGenerator(DrawingGenerator):
         plt.close(fig)
 
         print(f"[DEBUG] Saved debug preview: {out_file}")
+        
+    def installation_color(self, installation_type: str | None) -> int:
+        """
+        Map CableRouteRequest.installation_type -> DXF ACI color.
+        1=red, 2=yellow, 3=green, 4=cyan, 5=blue, 6=magenta, 7=white, ...
+        """
+        mapping = {
+            "Markkabel": 3,          # green
+            "Kanalisation": 5,       # blue
+            "Schakt med kabel": 2,   # yellow
+            "Endast schakt": 1,      # red
+        }
+        return mapping.get(installation_type, 7)  # default: white
+    
+    def map_Color(self, color_int: int | None) -> str:
+        """
+        Mappar en DXF ACI-färg (1–255) till en Matplotlib-färgsträng.
+        Används i PNG-debug (save_debug_preview_3857).
+        """
+        aci_to_mpl = {
+            1: "red",
+            2: "yellow",
+            3: "green",
+            4: "cyan",
+            5: "blue",
+            6: "magenta",
+            7: "white",
+            8: "gray",
+            9: "lightgray",
+        }
+        if color_int is None:
+            return "black"
+        return aci_to_mpl.get(int(color_int), "black")
 
     # ---------------- Huvudmetod ---------------
 
@@ -138,9 +236,11 @@ class EzDxfDrawingGenerator(DrawingGenerator):
         msp = doc.modelspace()
 
         # Lagerkonfiguration
-        doc.layers.new("CABLE_CENTERLINE", dxfattribs={"color": 7}) # Vit
-        doc.layers.new("TRENCH_WITH_DUCT", dxfattribs={"color": 1}) # Röd
-        doc.layers.new("TRENCH_NO_DUCT", dxfattribs={"color": 3})   # Grön
+        inst_type = getattr(request, "installation_type", None)
+        
+        doc.layers.new("CABLE_CENTERLINE", dxfattribs={"color": self.installation_color(inst_type)}) # Vit
+        doc.layers.new("TRENCH_WITH_DUCT", dxfattribs={"color": self.installation_color(inst_type)}) # Turkos
+        doc.layers.new("TRENCH_NO_DUCT", dxfattribs={"color": self.installation_color(inst_type)})   # Röd
         doc.layers.new("ANNOTATION", dxfattribs={"color": 7})
         doc.layers.new("BACKGROUND", dxfattribs={"color": 8})
 
@@ -199,6 +299,75 @@ class EzDxfDrawingGenerator(DrawingGenerator):
 
         # 🔍 Bygg LineString för schakt (för debug + ev. mer logik senare)
         trench_line_3857 = LineString(trench_coords_3857)
+        
+        try:
+            half_width = TRENCH_WIDTH / 2.0
+
+            # 2 parallella linjer runt trench_line_3857
+            left_edge = trench_line_3857.parallel_offset(
+                half_width, "left", join_style=2, mitre_limit=10.0
+            )
+            right_edge = trench_line_3857.parallel_offset(
+                half_width, "right", join_style=2, mitre_limit=10.0
+            )
+
+            # Ibland får man MultiLineString från parallel_offset – ta längsta delen
+            if isinstance(left_edge, MultiLineString):
+                left_edge = max(left_edge.geoms, key=lambda g: g.length)
+            if isinstance(right_edge, MultiLineString):
+                right_edge = max(right_edge.geoms, key=lambda g: g.length)
+
+            # Rita kanterna
+            left_coords = [(float(x), float(y)) for x, y in left_edge.coords]
+            right_coords = [(float(x), float(y)) for x, y in right_edge.coords]
+
+            msp.add_lwpolyline(
+                left_coords,
+                dxfattribs={"layer": "TRENCH_NO_DUCT"},  # samma lager/färg som din schakt
+            )
+            msp.add_lwpolyline(
+                right_coords,
+                dxfattribs={"layer": "TRENCH_NO_DUCT"},
+            )
+
+            # Tvärstreck över bandet
+            length = trench_line_3857.length
+            s = 0.0
+            bars = []
+            while s <= length:
+                # punkt på mittenlinjen
+                p_center = trench_line_3857.interpolate(s)
+
+                # liten offset framåt för att få riktning
+                s2 = min(s + 0.01, length)
+                p_next = trench_line_3857.interpolate(s2)
+
+                dx = p_next.x - p_center.x
+                dy = p_next.y - p_center.y
+                seg_len = (dx**2 + dy**2) ** 0.5 or 1.0
+
+                # normalvektor (vinkelrätt mot linjen)
+                nx = -dy / seg_len
+                ny = dx / seg_len
+
+                # två ändpunkter på tvärstrecket
+                x1 = p_center.x + nx * half_width
+                y1 = p_center.y + ny * half_width
+                x2 = p_center.x - nx * half_width
+                y2 = p_center.y - ny * half_width
+
+                bars.append(((x1, y1), (x2, y2)))
+                s += TRENCH_BAR_SPACING
+
+            # rita alla tvärstreck
+            for (x1, y1), (x2, y2) in bars:
+                msp.add_lwpolyline(
+                    [(float(x1), float(y1)), (float(x2), float(y2))],
+                    dxfattribs={"layer": "TRENCH_NO_DUCT"},
+                )
+
+        except Exception as e:
+            print(f"[WARN] Failed to draw trench pattern, falling back to single line: {e}")
 
         # 🔍 DEBUG: spara en PNG där vi ser kabel + schakt på kartan
         try:
@@ -207,22 +376,26 @@ class EzDxfDrawingGenerator(DrawingGenerator):
                 cable_line_3857=center_line,
                 trench_line_3857=trench_line_3857,
                 bbox_3857=bbox,
+                request=request
             )
         except Exception as e:
             print(f"[WARN] Could not create debug preview: {e}")
 
         # 6. Rita kabelcenterlinje
-        msp.add_lwpolyline(
-            full_route_coords_3857,
-            dxfattribs={"layer": "CABLE_CENTERLINE"},
-        )
+        # msp.add_lwpolyline(
+        #     full_route_coords_3857,
+        #     dxfattribs={
+        #         "layer": "CABLE_CENTERLINE",
+        #         "color": centerline_color,
+        #     },
+        # )
 
         # 7. Rita schaktlinje
-        trench_layer = "TRENCH_WITH_DUCT" if config.with_ducts else "TRENCH_NO_DUCT"
-        msp.add_lwpolyline(
-            trench_coords_3857,
-            dxfattribs={"layer": trench_layer},
-        )
+        # trench_layer = "TRENCH_WITH_DUCT" if config.with_ducts else "TRENCH_NO_DUCT"
+        # msp.add_lwpolyline(
+        #     trench_coords_3857,
+        #     dxfattribs={"layer": trench_layer},
+        # )
 
         # 8. Textinfo
         num_cables = sum(c.quantity for c in (request.cables or []))
